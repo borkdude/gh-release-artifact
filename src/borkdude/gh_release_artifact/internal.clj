@@ -39,43 +39,67 @@
       :out
       str/trim))
 
-(defn create-release [{:keys [:tag :commit :org :repo :draft
+(defn- post-release [{:keys [:tag :commit :org :repo :draft
                               :target-commitish :prerelease]
                        :or {draft true
                             target-commitish (or commit
                                                  (current-commit))}}]
-  (-> (http/post (release-endpoint org repo)
-                 (with-gh-headers
-                   {:body
-                    (cheshire/generate-string (cond-> {:tag_name tag
-                                                       :name tag
-                                                       :draft draft}
-                                                target-commitish
-                                                (assoc :target_commitish target-commitish)
-                                                prerelease
-                                                (assoc :prerelease prerelease)))}))
-      :body
-      (cheshire/parse-string true)))
+  (http/post (release-endpoint org repo)
+             (with-gh-headers
+               {:throw false
+                :body
+                (cheshire/generate-string (cond-> {:tag_name tag
+                                                   :name tag
+                                                   :draft draft}
+                                            target-commitish
+                                            (assoc :target_commitish target-commitish)
+                                            prerelease
+                                            (assoc :prerelease prerelease)))})))
+
+(defn- already-exists?
+  "Returns true if Github refused to create a release because one with the
+  tag exists already."
+  [{:keys [status body]}]
+  (and (= 422 status)
+       (some #(and (= "already_exists" (:code %)) (= "tag_name" (:field %)))
+             (:errors (cheshire/parse-string body true)))))
+
+(defn- release-error [msg {:keys [status body]}]
+  (ex-info msg {:status status :body body}))
+
+(defn create-release [opts]
+  (let [{:keys [status body] :as resp} (post-release opts)]
+    (if (= 201 status)
+      (cheshire/parse-string body true)
+      (throw (release-error (str "Github did not create the release, status " status) resp)))))
 
 (defn delete-release [{:keys [:org :repo :id]}]
   (http/delete (path (release-endpoint org repo) id) {:throw false}))
 
+(defn- await-release
+  "Returns the release with the tag, polling while Github's listing catches
+  up, or nil if it does not show up."
+  [org repo tag]
+  (loop [attempt 0]
+    (when (< attempt 10)
+      (Thread/sleep (* attempt 50))
+      (or (get-draft-release org repo tag)
+          (recur (inc attempt))))))
+
 (defn -release-for [{:keys [:org :repo :tag] :as opts}]
   (or (get-draft-release org repo tag)
-      (let [resp (create-release opts)
-            created-id (:id resp)
-            release (loop [attempt 0]
-                      (when (< attempt 10)
-                        (Thread/sleep (* attempt 50))
-                        ;; eventual consistency...
-                        (if-let [dr (get-draft-release org repo tag)]
-                          dr
-                          (recur (inc attempt)))))
-            release-id (:id release)]
-        (when-not (= created-id release-id)
-          ;; in this scenario some other process created a new release just before username
-          (delete-release (assoc opts :id created-id)))
-        release)))
+      (let [{:keys [status body] :as resp} (post-release opts)
+            created-id (when (= 201 status) (:id (cheshire/parse-string body true)))]
+        (when-not (or created-id (already-exists? resp))
+          (throw (release-error (str "Github did not create the release, status " status) resp)))
+        ;; with already_exists another process created the release first
+        (let [release (await-release org repo tag)]
+          (when-not release
+            (throw (ex-info (str "Release " tag " is not listed") {:tag tag})))
+          (when (and created-id (not= created-id (:id release)))
+            ;; another process created a release with the same tag just before us
+            (delete-release (assoc opts :id created-id)))
+          release))))
 
 (def release-for (memoize -release-for))
 

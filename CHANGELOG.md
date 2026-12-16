@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Use the release another process created when Github answers `already_exists`
+  to creating it, instead of failing. Parallel jobs that upload to the same
+  tag raced on this.
 - Throw when Github does not accept an upload, instead of printing the status
   and returning. A failed upload no longer leaves a green build.
 - Upload the new bytes before touching the existing asset when replacing one,

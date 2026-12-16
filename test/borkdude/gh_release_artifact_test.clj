@@ -261,3 +261,64 @@
                                (put! "artifact.zip" (str "theirs " (swap! writes inc)))))
                  :opts {:sha256 true}})]
       (is (= "artifact.zip.sha256 does not match artifact.zip" (ex-message error))))))
+
+(defn- release-for
+  "Calls -release-for against a fake Github. listings are the release lists
+  Github answers with, one per call, the last one repeated. post answers the
+  create request. Returns the release, the requests as [op id] pairs under
+  :log and what it threw under :error."
+  [{:keys [listings post]}]
+  (let [log (atom [])
+        lists (atom listings)
+        error (atom nil)
+        release (atom nil)]
+    (with-redefs-fn
+      {#'ghr/list-releases (fn [_ _]
+                             (let [[l & more] @lists]
+                               (when more (reset! lists more))
+                               (swap! log conj [:list])
+                               l))
+       #'ghr/current-commit (constantly "abc")
+       #'http/post (fn [_ _] (swap! log conj [:post]) post)
+       #'http/delete (fn [url _] (swap! log conj [:delete (fs/file-name url)]) {:status 204})}
+      #(try (reset! release (ghr/-release-for {:org "o" :repo "r" :tag "v1"}))
+            (catch Exception e (reset! error e))))
+    {:release @release :log @log :error @error}))
+
+(def ^:private already-exists
+  {:status 422
+   :body (cheshire/generate-string
+          {:message "Validation Failed"
+           :errors [{:resource "Release" :code "already_exists" :field "tag_name"}]})})
+
+(deftest release-for-test
+  (testing "an existing release is used without creating one"
+    (let [{:keys [release log]} (release-for {:listings [[{:tag_name "v1" :id 1}]]})]
+      (is (= 1 (:id release)))
+      (is (= [[:list]] log))))
+  (testing "a created release is looked up after the create"
+    (let [{:keys [release log]} (release-for {:listings [[] [{:tag_name "v1" :id 2}]]
+                                              :post {:status 201 :body (cheshire/generate-string {:id 2})}})]
+      (is (= 2 (:id release)))
+      (is (= [[:list] [:post] [:list]] log))))
+  (testing "already_exists from a concurrent create uses that release"
+    (let [{:keys [release log error]} (release-for {:listings [[] [] [{:tag_name "v1" :id 3}]]
+                                                    :post already-exists})]
+      (is (nil? error))
+      (is (= 3 (:id release)))
+      (is (= [[:list] [:post] [:list] [:list]] log))))
+  (testing "a duplicate created by a concurrent create is deleted"
+    (let [{:keys [release log]} (release-for {:listings [[] [{:tag_name "v1" :id 5} {:tag_name "v1" :id 4}]]
+                                              :post {:status 201 :body (cheshire/generate-string {:id 5})}})]
+      (is (= 4 (:id release)))
+      (is (= [:delete "5"] (last log)))))
+  (testing "another validation error throws"
+    (let [{:keys [error]} (release-for {:listings [[]]
+                                        :post {:status 422 :body (cheshire/generate-string
+                                                                  {:errors [{:code "invalid" :field "target_commitish"}]})}})]
+      (is (= 422 (:status (ex-data error))))))
+  (testing "already_exists with a release that never shows up throws"
+    (let [{:keys [error log]} (release-for {:listings [[]] :post already-exists})]
+      (is (= "Release v1 is not listed" (ex-message error)))
+      (is (not-any? #{[:delete]} log)))))
+
